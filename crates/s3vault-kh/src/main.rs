@@ -7,6 +7,7 @@
 //!     back, compare SHA-256, check its object lock, record the place
 //! s3vault-kh kit-push --mirror CFG --file KIT [--require-lock-days N]      the recovery kit as `recovery-kit.tar`
 //! s3vault-kh mirror-versions --mirror CFG [--object keystore.s3vks]       list versions (id, time, size, latest)
+//!     and delete (B2: hide) markers (id, time, `delete-marker`, latest)
 //! s3vault-kh mirror-pull --mirror CFG --out FILE [--version-id V] [--object NAME]
 //! s3vault-kh mirror-pull-all --mirror CFG --out-dir DIR                   every keystore version (drills)
 //! s3vault-kh mirror-delete-version --mirror CFG --version-id V [--object NAME]
@@ -170,51 +171,84 @@ impl S3 {
         Ok(out)
     }
 
-    /// ListObjectVersions (`GET /?versions&prefix=`), signed by hand: rusty-s3 has no action for it.
+    /// ListObjectVersions (`GET /?versions&prefix=`), presigned by hand: rusty-s3 has no action for it.
+    /// Returns the versions and the delete (B2: hide) markers of exactly `key`, in the order the store lists
+    /// them (newest first).
     fn versions(&self, key: &str) -> Result<Vec<Version>> {
-        let url = self.bucket.base_url().clone();
-        let date = jiff::Timestamp::now();
-        let q = [("versions", ""), ("prefix", key)];
-        let signed = rusty_s3::signing::sign(
-            &date,
-            Method::Get,
-            url,
+        let url = list_versions_url(
+            &self.bucket,
             self.creds.key(),
             self.creds.secret(),
-            None,
-            self.bucket.region(),
-            600,
-            q.iter().copied(),
-            std::iter::empty(),
+            &jiff::Timestamp::now(),
+            key,
         );
-        let r = self.http.get(signed).send()?;
-        if !r.status().is_success() {
-            bail!("LIST VERSIONS: {}", r.status());
+        let r = self.http.get(url).send()?;
+        let st = r.status();
+        if !st.is_success() {
+            bail!("LIST VERSIONS: {st} {}", r.text().unwrap_or_default());
         }
-        let text = r.text()?;
-        let mut v = Vec::new();
-        for block in text.split("<Version>").skip(1) {
-            let block = block.split("</Version>").next().unwrap_or("");
-            let tag = |t: &str| -> String {
-                block
-                    .split(&format!("<{t}>"))
-                    .nth(1)
-                    .and_then(|s| s.split(&format!("</{t}>")).next())
-                    .unwrap_or("")
-                    .to_string()
-            };
-            if tag("Key") != key {
-                continue;
-            }
-            v.push(Version {
-                id: tag("VersionId"),
-                latest: tag("IsLatest") == "true",
-                modified: tag("LastModified"),
-                size: tag("Size").parse().unwrap_or(0),
-            });
-        }
-        Ok(v)
+        parse_versions(&r.text()?, key)
     }
+}
+
+/// The presigned URL for ListObjectVersions of `prefix`. SigV4 wants the canonical query string sorted by
+/// name (byte order, after encoding), and `rusty_s3::signing::sign` takes the caller's parameters as they come
+/// (it merges them with its own sorted `X-Amz-*` ones, it does not sort them): passing `versions` before
+/// `prefix` signed `...&versions=&prefix=...`, which AWS and B2 reject with 403 (moto does not check).
+fn list_versions_url(bucket: &Bucket, key: &str, secret: &str, date: &jiff::Timestamp, prefix: &str) -> url::Url {
+    let mut q = vec![("versions", ""), ("prefix", prefix)];
+    q.sort();
+    rusty_s3::signing::sign(
+        date,
+        Method::Get,
+        bucket.base_url().clone(),
+        key,
+        secret,
+        None,
+        bucket.region(),
+        600,
+        q.iter().copied(),
+        std::iter::empty(),
+    )
+}
+
+/// `<Version>` and `<DeleteMarker>` entries of a ListVersionsResult whose key is `key`.
+fn parse_versions(text: &str, key: &str) -> Result<Vec<Version>> {
+    let tag = |block: &str, t: &str| -> String {
+        block
+            .split(&format!("<{t}>"))
+            .nth(1)
+            .and_then(|s| s.split(&format!("</{t}>")).next())
+            .unwrap_or("")
+            .to_string()
+    };
+    if tag(text, "IsTruncated") == "true" {
+        bail!("LIST VERSIONS {key}: the listing is truncated (more than one page of versions); not supported");
+    }
+    let mut v = Vec::new();
+    let mut rest = text;
+    loop {
+        let next = [("<Version>", "</Version>", false), ("<DeleteMarker>", "</DeleteMarker>", true)]
+            .into_iter()
+            .filter_map(|(open, close, marker)| rest.find(open).map(|i| (i, open, close, marker)))
+            .min_by_key(|x| x.0);
+        let Some((i, open, close, marker)) = next else { break };
+        let body = &rest[i + open.len()..];
+        let end = body.find(close).ok_or_else(|| anyhow!("LIST VERSIONS: unterminated {open}"))?;
+        let block = &body[..end];
+        rest = &body[end + close.len()..];
+        if tag(block, "Key") != key {
+            continue;
+        }
+        v.push(Version {
+            id: tag(block, "VersionId"),
+            latest: tag(block, "IsLatest") == "true",
+            modified: tag(block, "LastModified"),
+            size: tag(block, "Size").parse().unwrap_or(0),
+            marker,
+        });
+    }
+    Ok(v)
 }
 
 #[derive(Debug)]
@@ -223,6 +257,8 @@ struct Version {
     latest: bool,
     modified: String,
     size: u64,
+    /// a delete marker (B2: hide marker); it has no bytes to fetch
+    marker: bool,
 }
 
 mod base64_md5 {
@@ -294,7 +330,11 @@ fn run() -> Result<()> {
             let s3 = S3::load(&need(&args, "--mirror")?)?;
             let obj = arg(&args, "--object").unwrap_or_else(|| KS_OBJECT.into());
             for v in s3.versions(&obj)? {
-                println!("{} {} {} bytes{}", v.id, v.modified, v.size, if v.latest { " latest" } else { "" });
+                if v.marker {
+                    println!("{} {} delete-marker{}", v.id, v.modified, if v.latest { " latest" } else { "" });
+                } else {
+                    println!("{} {} {} bytes{}", v.id, v.modified, v.size, if v.latest { " latest" } else { "" });
+                }
             }
         }
         "mirror-pull" => {
@@ -313,7 +353,7 @@ fn run() -> Result<()> {
             let s3 = S3::load(&need(&args, "--mirror")?)?;
             let out = PathBuf::from(need(&args, "--out-dir")?);
             std::fs::create_dir_all(&out)?;
-            for v in s3.versions(KS_OBJECT)? {
+            for v in s3.versions(KS_OBJECT)?.into_iter().filter(|v| !v.marker) {
                 let b = s3.get(KS_OBJECT, Some(&v.id))?;
                 let i = PublicInfo::parse(&b)?;
                 let p = out.join(s3vault_format::keystore::epoch_file_name(i.epoch));
@@ -488,4 +528,93 @@ fn sample(args: &[String]) -> Result<()> {
     }
     println!("sample: ok");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // AWS documentation example credentials and date (Fri, 24 May 2013 00:00:00 GMT), as in the SigV4 test
+    // suite. The expected URLs were produced by an independent implementation, botocore's S3SigV4QueryAuth
+    // (fixed clock, expires 600), for `GET /?versions&prefix=...`.
+    const AK: &str = "AKIAIOSFODNN7EXAMPLE";
+    const SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    const CRED: &str = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2F";
+
+    fn date() -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_369_353_600).unwrap()
+    }
+
+    fn query_pairs(u: &url::Url) -> Vec<String> {
+        u.query().unwrap().split('&').map(String::from).collect()
+    }
+
+    #[test]
+    fn list_versions_vhost_matches_botocore() {
+        let b = Bucket::new("https://s3.amazonaws.com".parse().unwrap(), UrlStyle::VirtualHost, "examplebucket", "us-east-1")
+            .unwrap();
+        let u = list_versions_url(&b, AK, SK, &date(), "keystore.s3vks");
+        assert_eq!(
+            u.as_str(),
+            format!(
+                "https://examplebucket.s3.amazonaws.com/?{CRED}us-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z\
+                 &X-Amz-Expires=600&X-Amz-SignedHeaders=host&prefix=keystore.s3vks&versions=\
+                 &X-Amz-Signature=64c6d1010eeb2b4c2fe52ff242631148da0b18ea83d60f678ba1e8989220c546"
+            )
+        );
+    }
+
+    #[test]
+    fn list_versions_prefix_is_encoded_and_signed() {
+        // a prefix with `/`, space and `+`: RFC 3986 encoded in the canonical query (`%2F`, `%20`, `%2B`)
+        let b = Bucket::new("https://s3.amazonaws.com".parse().unwrap(), UrlStyle::VirtualHost, "examplebucket", "us-east-1")
+            .unwrap();
+        let u = list_versions_url(&b, AK, SK, &date(), "dir/a b+c.txt");
+        let q = query_pairs(&u);
+        assert!(q.contains(&"prefix=dir%2Fa%20b%2Bc.txt".to_string()), "{u}");
+        assert!(q.contains(&"versions=".to_string()), "empty value signed as `versions=`: {u}");
+        assert!(
+            q.contains(&"X-Amz-Signature=2f3f7a867211a0c51f33f68cde06d99e6c6a1d999ef3f86484d17665dfc2e052".to_string()),
+            "{u}"
+        );
+    }
+
+    #[test]
+    fn list_versions_path_style_b2_matches_botocore() {
+        // the mirror's shape: path style, B2 region
+        let b = Bucket::new(
+            "https://s3.eu-central-003.backblazeb2.com".parse().unwrap(),
+            UrlStyle::Path,
+            "examplebucket",
+            "eu-central-003",
+        )
+        .unwrap();
+        let u = list_versions_url(&b, AK, SK, &date(), "keystore.s3vks");
+        assert_eq!(u.path(), "/examplebucket/");
+        let q = query_pairs(&u);
+        assert!(
+            q.contains(&"X-Amz-Signature=3595f37ffce6de1421c56a3ae3bc4fa521abc78d15d354d2964577eaeea497aa".to_string()),
+            "{u}"
+        );
+        // the signed parameters (everything but the signature) are in canonical order
+        let names: Vec<&str> = q.iter().map(|p| p.split('=').next().unwrap()).filter(|n| *n != "X-Amz-Signature").collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn parse_versions_and_markers() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult><Name>b</Name><Prefix>k.txt</Prefix><IsTruncated>false</IsTruncated>
+<DeleteMarker><Key>k.txt</Key><VersionId>m1</VersionId><IsLatest>true</IsLatest><LastModified>2026-11-27T22:44:26.996Z</LastModified></DeleteMarker>
+<Version><Key>k.txt</Key><VersionId>v2</VersionId><IsLatest>false</IsLatest><LastModified>2026-11-27T22:44:26.365Z</LastModified><Size>37</Size></Version>
+<Version><Key>k.txt.other</Key><VersionId>x</VersionId><IsLatest>true</IsLatest><LastModified>t</LastModified><Size>1</Size></Version>
+</ListVersionsResult>"#;
+        let v = parse_versions(xml, "k.txt").unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(v[0].marker && v[0].latest && v[0].id == "m1");
+        assert!(!v[1].marker && !v[1].latest && v[1].id == "v2" && v[1].size == 37);
+        assert!(parse_versions(&xml.replace("<IsTruncated>false", "<IsTruncated>true"), "k.txt").is_err());
+    }
 }
