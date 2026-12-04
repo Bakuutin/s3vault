@@ -3148,11 +3148,9 @@ dependencies = [
  "rusty-s3",
  "s3vault-format",
  "serde",
- "serde_json",
  "sha2 0.10.9",
  "toml",
  "url",
- "zeroize",
 ]
 
 [[package]]

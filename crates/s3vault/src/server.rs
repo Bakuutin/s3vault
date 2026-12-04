@@ -37,13 +37,10 @@ pub fn bind(addr: &str) -> Result<TcpListener> {
     };
     let s = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     s.set_reuse_address(true)?;
-    #[cfg(target_os = "linux")]
-    {
-        if sa.is_ipv4() {
-            s.set_freebind_v4(true)?;
-        } else {
-            s.set_freebind_v6(true)?;
-        }
+    if sa.is_ipv4() {
+        s.set_freebind_v4(true)?;
+    } else {
+        s.set_freebind_v6(true)?;
     }
     s.set_nonblocking(true)?;
     s.bind(&sa.into()).with_context(|| format!("bind {addr}"))?;

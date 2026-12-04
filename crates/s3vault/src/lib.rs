@@ -12,11 +12,13 @@ pub mod erasure;
 pub mod index;
 pub mod migrate;
 pub mod promote;
+pub mod queue;
 pub mod remote;
 pub mod s3;
 pub mod server;
 pub mod spool;
 pub mod streams;
+pub mod tiers;
 pub mod vault;
 
 use anyhow::Result;
@@ -78,7 +80,16 @@ pub async fn start(cfg: config::Config) -> Result<Running> {
         };
         tasks.push(tokio::spawn(admin::serve_admin(l, ctx, rx.clone())));
     }
-    tokio::spawn(background::unlock_loop(vault.clone(), wake.clone()));
+    if cfg.tiers_on() {
+        tiers::spawn_workers(vault.clone());
+    }
+    {
+        let (vault, fills, wake) = (vault.clone(), fills.clone(), wake.clone());
+        tokio::spawn(async move {
+            background::unlock_loop(vault.clone(), wake).await;
+            background::resume_fills(&vault, &fills);
+        });
+    }
     tokio::spawn(background::maintenance_loop(vault.clone()));
     Ok(Running {
         vault,

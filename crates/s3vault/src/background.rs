@@ -35,17 +35,14 @@ pub fn harden_process() {
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &rl);
-        #[cfg(target_os = "linux")]
-        {
-            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-            if libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) != 0 {
-                warn!(
-                    "mlockall failed ({}); raise LimitMEMLOCK, and keep swap off",
-                    std::io::Error::last_os_error()
-                );
-            } else {
-                info!("memory locked (mlockall)");
-            }
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        if libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) != 0 {
+            warn!(
+                "mlockall failed ({}); raise LimitMEMLOCK, and keep swap off",
+                std::io::Error::last_os_error()
+            );
+        } else {
+            info!("memory locked (mlockall)");
         }
     }
 }
@@ -163,6 +160,7 @@ pub struct FillStatus {
 
 pub struct FillHandle {
     pub stop: AtomicBool,
+    index: Arc<Index>,
     pub status: Mutex<FillStatus>,
 }
 
@@ -202,6 +200,11 @@ impl Fills {
         match self.map.lock().unwrap().get(bucket) {
             Some(h) => {
                 h.stop.store(true, Ordering::SeqCst);
+                // An operator stop must survive a restart that comes before the loop notices the flag.
+                let bucket = h.status.lock().unwrap().bucket.clone();
+                if let Err(e) = h.index.fill_clear_run(&bucket) {
+                    warn!(bucket = %bucket, "fill: could not clear the resume flag: {e}");
+                }
                 true
             }
             None => false,
@@ -239,8 +242,13 @@ impl Fills {
             row.finished = false;
             t.index.fill_put(&row).map_err(|e| e.to_string())?;
         }
+        // Persisted before the task starts: a restart resumes this fill with these arguments.
+        t.index
+            .fill_set_run(bucket, rate, concurrency as u64)
+            .map_err(|e| e.to_string())?;
         let h = Arc::new(FillHandle {
             stop: AtomicBool::new(false),
+            index: t.index.clone(),
             status: Mutex::new(FillStatus {
                 bucket: bucket.to_string(),
                 running: true,
@@ -266,14 +274,53 @@ impl Fills {
             let mut st = h.status.lock().unwrap();
             st.running = false;
             st.elapsed_ms = now_ms() - st.started_ms;
-            if let Err(e) = res {
-                error!(bucket = %bucket, "fill stopped: {e:#}");
-                st.last_error = Some(format!("{e:#}"));
+            match res {
+                // Finished, stopped or capped by `max_objects`: not resumed by a restart.
+                Ok(()) => {
+                    if let Err(e) = h.index.fill_clear_run(&bucket) {
+                        warn!(bucket = %bucket, "fill: could not clear the resume flag: {e}");
+                    }
+                }
+                // An error leaves the flag set: the next start tries again.
+                Err(e) => {
+                    error!(bucket = %bucket, "fill stopped: {e:#}");
+                    st.last_error = Some(format!("{e:#}"));
+                }
             }
             info!(bucket = %bucket, copied = st.session_copied, bytes = st.session_bytes, skipped = st.session_skipped,
                   errors = st.session_errors, elapsed_ms = st.elapsed_ms, "fill session ended");
         });
         Ok(())
+    }
+}
+
+/// After an unlock at start: resume every fill that was running when the process stopped (started and
+/// neither stopped nor ended, with a cursor), using the rate and concurrency of its last start.
+pub fn resume_fills(vault: &Arc<Vault>, fills: &Arc<Fills>) {
+    let Ok(u) = vault.unlocked() else { return };
+    let mut names: Vec<&String> = vault.buckets.keys().collect();
+    names.sort();
+    for name in names {
+        let b = &vault.buckets[name];
+        if b.fallback.is_none() || b.fallback_retired {
+            continue;
+        }
+        let Ok((_, t)) = vault.tenant_of(&u, name) else { continue };
+        let Ok(row) = t.index.fill_get(name) else { continue };
+        if !row.auto_resume || row.finished || row.cursor.is_empty() {
+            continue;
+        }
+        let rate = if row.run_rate > 0 { row.run_rate } else { vault.cfg.fill.rate_bytes_per_sec }.max(1);
+        let conc = if row.run_concurrency > 0 {
+            row.run_concurrency as usize
+        } else {
+            vault.cfg.fill.concurrency
+        }
+        .clamp(1, crate::config::MAX_FILL_CONCURRENCY);
+        match fills.start(vault.clone(), name, None, rate, conc, false) {
+            Ok(()) => info!(bucket = %name, cursor = %row.cursor, "fill resumed after a restart"),
+            Err(e) => warn!(bucket = %name, "fill not resumed: {e}"),
+        }
     }
 }
 
@@ -613,7 +660,8 @@ pub async fn reconcile(
             "the fallback of {bucket} lists no objects (retired, emptied or the wrong bucket): reconcile refused"
         );
     }
-    let mut stale_rows: Vec<ObjRow> = Vec::new();
+    // Each stale row with whether the fallback no longer has the key (gone) or holds another ETag (changed).
+    let mut stale_rows: Vec<(ObjRow, bool)> = Vec::new();
     let mut after = String::new();
     let mut fb_buf: std::collections::VecDeque<ListItem> = Default::default();
     let mut fb_after = String::new();
@@ -676,24 +724,21 @@ pub async fn reconcile(
                     Err(e) => bail!("fallback HEAD failed, reconcile aborted: {e}"),
                 },
             };
-            let stale = match &fallback_etag {
+            let gone = match &fallback_etag {
                 None => {
                     rep.gone_in_fallback += 1;
                     true
                 }
                 Some(e) if !e.is_empty() && *e != r.etag => {
                     rep.changed_in_fallback += 1;
-                    true
+                    false
                 }
-                Some(_) => false,
+                Some(_) => continue,
             };
-            if !stale {
-                continue;
-            }
             if rep.examples.len() < 20 {
                 rep.examples.push(r.key.clone());
             }
-            stale_rows.push(r);
+            stale_rows.push((r, gone));
         }
         after = next_after;
     }
@@ -720,8 +765,8 @@ pub async fn reconcile(
                 max_fraction * 100.0
             );
         }
-        for r in &stale_rows {
-            if vault.remove_if_unchanged(&t, &b, r).await? {
+        for (r, gone) in &stale_rows {
+            if vault.remove_if_unchanged(&t, &b, r, *gone).await? {
                 rep.removed += 1;
             }
         }

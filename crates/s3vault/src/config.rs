@@ -20,6 +20,56 @@ pub struct Config {
     pub clients: Vec<ClientCfg>,
     #[serde(default)]
     pub fill: FillCfg,
+    /// D: the slow mirror of B2 (a second S3 store). Same format and names as B2; never deleted by s3vault.
+    #[serde(default)]
+    pub d: Option<RemoteCfg>,
+    /// Tiered flow settings: read order, replication rate, workers, queue.
+    #[serde(default)]
+    pub replication: ReplicationCfg,
+}
+
+/// Settings of the tiered flow. Reads try B2 first, then D.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationCfg {
+    /// Order in which a read tries the tiers. Names: `b2`, `d`. `b2` must be present. The default is
+    /// B2 (fast), then D (slow, used on a B2 miss).
+    #[serde(default = "default_read_order")]
+    pub read_order: Vec<String>,
+    /// Cap of the B2 to D replication (P1), bytes per second. Default 500000 (500 KB/s).
+    #[serde(default = "default_repl_rate")]
+    pub rate_bytes_per_sec: u64,
+    /// Queue worker tasks. One of them serves P0 only when there are at least two. 0 = no workers: the
+    /// tests run the queue by hand (`tiers::drain`).
+    #[serde(default = "default_workers")]
+    pub workers: usize,
+    /// Durable queue database, relative to `server.data_dir` (sqlcipher, under the master's system key).
+    #[serde(default = "default_queue_db")]
+    pub queue_db: PathBuf,
+}
+
+impl Default for ReplicationCfg {
+    fn default() -> Self {
+        ReplicationCfg {
+            read_order: default_read_order(),
+            rate_bytes_per_sec: default_repl_rate(),
+            workers: default_workers(),
+            queue_db: default_queue_db(),
+        }
+    }
+}
+
+fn default_read_order() -> Vec<String> {
+    vec!["b2".into(), "d".into()]
+}
+fn default_repl_rate() -> u64 {
+    500_000
+}
+fn default_workers() -> usize {
+    2
+}
+fn default_queue_db() -> PathBuf {
+    PathBuf::from("queue.db")
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -378,6 +428,7 @@ impl Config {
                 bail!("admin_listen needs admin_token_file (s3vault gen-admin-token --out FILE)");
             }
         }
+        self.validate_tiers()?;
         if !(0.0..=1.0).contains(&self.fill.reconcile_max_fraction) {
             bail!("fill.reconcile_max_fraction must be within 0..1");
         }
@@ -398,6 +449,38 @@ impl Config {
                     bail!("keys.source = \"file\" needs file");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Whether the tiered flow is on (the D tier is configured).
+    pub fn tiers_on(&self) -> bool {
+        self.d.is_some()
+    }
+
+    /// Checks of the tiered flow settings (see [`ReplicationCfg`]).
+    pub fn validate_tiers(&self) -> Result<()> {
+        let r = &self.replication;
+        if let Some(c) = &self.d
+            && c.bucket.is_none()
+        {
+            bail!("tier d: bucket is required");
+        }
+        let mut seen = HashSet::new();
+        for t in &r.read_order {
+            if !seen.insert(t.as_str()) {
+                bail!("replication.read_order names {t} twice");
+            }
+            match t.as_str() {
+                "b2" | "d" => {}
+                other => bail!("replication.read_order: unknown tier {other} (b2, d)"),
+            }
+        }
+        if !seen.contains("b2") {
+            bail!("replication.read_order must contain b2 (the store of record)");
+        }
+        if r.rate_bytes_per_sec == 0 {
+            bail!("replication.rate_bytes_per_sec must be above 0");
         }
         Ok(())
     }

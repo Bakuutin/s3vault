@@ -90,6 +90,12 @@ pub struct FillRow {
     pub skipped: u64,
     pub errors: u64,
     pub finished: bool,
+    /// The fill was running when last asked (started, not stopped, not ended): a restart resumes it.
+    /// Written only by `fill_set_run` / `fill_clear_run`, never by `fill_put`.
+    pub auto_resume: bool,
+    /// Rate (bytes per second) and concurrency of the last start (0 = the `[fill]` defaults).
+    pub run_rate: u64,
+    pub run_concurrency: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -184,9 +190,22 @@ impl Index {
                 mtime_ms INTEGER NOT NULL, PRIMARY KEY (upload_id, part_number)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS fill (
                 bucket TEXT PRIMARY KEY, cursor TEXT NOT NULL, copied INTEGER NOT NULL, bytes INTEGER NOT NULL,
-                skipped INTEGER NOT NULL, errors INTEGER NOT NULL, finished INTEGER NOT NULL);
+                skipped INTEGER NOT NULL, errors INTEGER NOT NULL, finished INTEGER NOT NULL,
+                auto_resume INTEGER NOT NULL DEFAULT 0, run_rate INTEGER NOT NULL DEFAULT 0,
+                run_concurrency INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         )?;
+        // An index made before the resume columns existed.
+        let has_resume = conn
+            .prepare("SELECT 1 FROM pragma_table_info('fill') WHERE name = 'auto_resume'")?
+            .exists([])?;
+        if !has_resume {
+            conn.execute_batch(
+                "ALTER TABLE fill ADD COLUMN auto_resume INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE fill ADD COLUMN run_rate INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE fill ADD COLUMN run_concurrency INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         Ok(Index {
             conn: Mutex::new(conn),
             changes: AtomicU64::new(1),
@@ -535,7 +554,7 @@ impl Index {
     pub fn fill_get(&self, bucket: &str) -> Result<FillRow> {
         let c = self.c();
         let mut st = c.prepare_cached(
-            "SELECT cursor, copied, bytes, skipped, errors, finished FROM fill WHERE bucket = ?1",
+            "SELECT cursor, copied, bytes, skipped, errors, finished, auto_resume, run_rate, run_concurrency FROM fill WHERE bucket = ?1",
         )?;
         Ok(st
             .query_row(params![bucket], |r| {
@@ -547,6 +566,9 @@ impl Index {
                     skipped: r.get::<_, i64>(3)? as u64,
                     errors: r.get::<_, i64>(4)? as u64,
                     finished: r.get::<_, i64>(5)? != 0,
+                    auto_resume: r.get::<_, i64>(6)? != 0,
+                    run_rate: r.get::<_, i64>(7)? as u64,
+                    run_concurrency: r.get::<_, i64>(8)? as u64,
                 })
             })
             .optional()?
@@ -556,11 +578,31 @@ impl Index {
             }))
     }
 
+    /// Progress of a fill (cursor and counters). Leaves the resume columns alone.
     pub fn fill_put(&self, f: &FillRow) -> Result<()> {
         self.c().execute(
-            "INSERT OR REPLACE INTO fill (bucket, cursor, copied, bytes, skipped, errors, finished) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO fill (bucket, cursor, copied, bytes, skipped, errors, finished) VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(bucket) DO UPDATE SET cursor = excluded.cursor, copied = excluded.copied, bytes = excluded.bytes,
+                skipped = excluded.skipped, errors = excluded.errors, finished = excluded.finished",
             params![f.bucket, f.cursor, f.copied as i64, f.bytes as i64, f.skipped as i64, f.errors as i64, f.finished as i64],
         )?;
+        Ok(())
+    }
+
+    /// A fill was started: a restart resumes it with this rate and concurrency until it ends or is stopped.
+    pub fn fill_set_run(&self, bucket: &str, rate: u64, concurrency: u64) -> Result<()> {
+        self.c().execute(
+            "INSERT INTO fill (bucket, cursor, copied, bytes, skipped, errors, finished, auto_resume, run_rate, run_concurrency)
+             VALUES (?1,'',0,0,0,0,0,1,?2,?3)
+             ON CONFLICT(bucket) DO UPDATE SET auto_resume = 1, run_rate = excluded.run_rate, run_concurrency = excluded.run_concurrency",
+            params![bucket, rate as i64, concurrency as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The fill was stopped or ended: a restart does not resume it.
+    pub fn fill_clear_run(&self, bucket: &str) -> Result<()> {
+        self.c().execute("UPDATE fill SET auto_resume = 0 WHERE bucket = ?1", params![bucket])?;
         Ok(())
     }
 

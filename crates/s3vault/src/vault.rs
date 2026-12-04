@@ -116,6 +116,8 @@ pub struct Unlocked {
     status: RwLock<HashMap<String, String>>,
     /// The erasure ledger (merged from the key service and the local copy).
     pub ledger: Mutex<Ledger>,
+    /// The durable queue of the tiered flow (`None` when D is not configured).
+    pub queue: Option<Arc<crate::queue::JobQueue>>,
 }
 
 impl Unlocked {
@@ -184,7 +186,7 @@ pub struct ObjInfo {
 }
 
 impl ObjInfo {
-    fn from_row(r: &ObjRow) -> ObjInfo {
+    pub(crate) fn from_row(r: &ObjRow) -> ObjInfo {
         ObjInfo {
             size: r.size,
             etag: r.etag.clone(),
@@ -276,6 +278,10 @@ pub struct Vault {
     pub last_unlock_error: RwLock<Option<String>>,
     /// Promote on read (see `promote`).
     pub promoter: Promoter,
+    /// D, the mirror of B2 (tiered flow; the second read tier).
+    pub d: Option<Arc<Remote>>,
+    /// Rate cap of the B2 to D replication (`replication.rate_bytes_per_sec`).
+    pub repl_throttle: Arc<Throttle>,
     /// Byte budget per bucket with a fallback, shared by its fill and its promotions.
     throttles: HashMap<String, Arc<Throttle>>,
     me: Weak<Vault>,
@@ -330,6 +336,11 @@ impl Vault {
                 }),
             );
         }
+        let d = match &cfg.d {
+            Some(c) => Some(Arc::new(Remote::from_cfg("tier:d", c, None)?)),
+            None => None,
+        };
+        let repl_throttle = Arc::new(Throttle::new(cfg.replication.rate_bytes_per_sec));
         let spool_dir = cfg.server.data_dir.join("spool");
         let staging_dir = cfg.server.data_dir.join("staging");
         std::fs::create_dir_all(&spool_dir)?;
@@ -364,6 +375,8 @@ impl Vault {
             started_ms: now_ms(),
             last_unlock_error: RwLock::new(None),
             promoter: Promoter::default(),
+            d,
+            repl_throttle,
             throttles,
             me: me.clone(),
         }))
@@ -435,6 +448,17 @@ impl Vault {
         self.merge_ledger(&mut ledger, &bundle.ledger)?;
         let mut spool_key = zeroize::Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(&mut *spool_key);
+        let queue = if self.tiers_on() {
+            let q = crate::queue::JobQueue::open(
+                &self.cfg.server.data_dir.join(&self.cfg.replication.queue_db),
+                &master.system_db_key(),
+                &self.cfg.server.data_dir.join("queue").join("stage"),
+            )
+            .context("open the durable queue with this keyring")?;
+            Some(Arc::new(q))
+        } else {
+            None
+        };
         let u = Unlocked {
             master,
             sys: Arc::new(sys),
@@ -442,6 +466,7 @@ impl Vault {
             tenants: RwLock::new(HashMap::new()),
             status: RwLock::new(HashMap::new()),
             ledger: Mutex::new(ledger),
+            queue,
         };
         self.load_tenants(&u, &bundle.tenants)?;
         *self.state.write().unwrap() = Some(Arc::new(u));
@@ -553,7 +578,7 @@ impl Vault {
             .ok_or(VaultError::NoSuchBucket)
     }
 
-    async fn lock_key(&self, bucket: &str, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
+    pub(crate) async fn lock_key(&self, bucket: &str, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (bucket, key).hash(&mut h);
@@ -634,10 +659,12 @@ impl Vault {
             origin,
         };
         t.index.upsert(&row)?;
+        // Tiered flow: B2 has acknowledged the write, so the replication job may be queued.
+        self.queue_after_b2(&row, t, tombstone, layout.total_len())?;
         Ok(row)
     }
 
-    async fn upload(
+    pub(crate) async fn upload(
         &self,
         store: &Remote,
         name: &str,
@@ -711,6 +738,10 @@ impl Vault {
             Some(r) if r.state == TOMBSTONE => Err(VaultError::NoSuchKey),
             Some(r) => Ok(ObjInfo::from_row(&r)),
             None => match &b.fallback {
+                None if self.tiers_on() => match self.head_d(&t, bucket, key).await? {
+                    Some(info) => Ok(info),
+                    None => Err(VaultError::NoSuchKey),
+                },
                 None => Err(VaultError::NoSuchKey),
                 Some(fb) => {
                     let _live = LiveGuard::new(&self.live_fetches);
@@ -737,8 +768,20 @@ impl Vault {
         let (b, t) = self.tenant_of(&u, bucket)?;
         let row = match t.index.get(bucket, key)? {
             Some(r) if r.state == TOMBSTONE => return Err(VaultError::NoSuchKey),
+            Some(r) if self.tiers_on() => {
+                return match self.get_tiered(&u, &b, &t, key, Some(r), range).await? {
+                    Some(g) => Ok(g),
+                    None => Err(VaultError::NoSuchKey),
+                };
+            }
             Some(r) => r,
             None => {
+                // No row: the D copy (encrypted, its header describes the object) before the legacy fallback.
+                if self.tiers_on()
+                    && let Some(g) = self.get_tiered(&u, &b, &t, key, None, range.clone()).await?
+                {
+                    return Ok(g);
+                }
                 let Some(fb) = &b.fallback else {
                     return Err(VaultError::NoSuchKey);
                 };
@@ -1055,34 +1098,14 @@ impl Vault {
         let (b, t) = self.tenant_of(&u, bucket)?;
         let _g = self.lock_key(bucket, key).await;
         let existing = t.index.get(bucket, key)?;
-        if b.fallback.is_some() {
+        // Tiered flow: the tombstone goes to B2 first; D is updated by the queue.
+        if b.fallback.is_some() || self.tiers_on() {
             // A tombstone object in the store (and the index): the fallback can never bring the key back,
             // and a rebuild from the store alone keeps it deleted.
             if matches!(&existing, Some(r) if r.state == TOMBSTONE) {
                 return Ok(());
             }
-            let empty_sha = hex::encode(<Sha256 as sha2::Digest>::digest(b""));
-            let info = ObjInfo {
-                size: 0,
-                etag: String::new(),
-                content_type: None,
-                meta: BTreeMap::new(),
-                mtime_ms: now_ms(),
-            };
-            let generation = next_generation(existing.map(|r| r.generation));
-            self.write_object(
-                &t,
-                &b.store,
-                bucket,
-                key,
-                empty(),
-                &info,
-                empty_sha,
-                generation,
-                true,
-                0,
-            )
-            .await?;
+            self.write_tombstone(&t, &b, key, existing.map(|r| r.generation)).await?;
         } else {
             if existing.is_none() {
                 return Ok(());
@@ -1146,15 +1169,24 @@ impl Vault {
     }
 
     /// Remove a row and its stored object if the row is still exactly `r` (reconcile of stale filled copies).
+    /// `gone`: the fallback no longer has the key. With the tiered flow on, D may hold the same copy and a read
+    /// would serve it again, so a gone key gets a tombstone written like a delete (B2 first, D by the queue;
+    /// D itself is never deleted from). A key that only changed in the fallback is removed as before, so the
+    /// fallback's new object can fill it again (a D copy of the old object is not reached).
     pub async fn remove_if_unchanged(
         &self,
         t: &TenantRt,
         b: &BucketRt,
         r: &ObjRow,
+        gone: bool,
     ) -> VResult<bool> {
         let _g = self.lock_key(&b.name, &r.key).await;
         match t.index.get(&b.name, &r.key)? {
             Some(cur) if cur.generation == r.generation && cur.origin == r.origin => {
+                if gone && self.tiers_on() {
+                    self.write_tombstone(t, b, &r.key, Some(cur.generation)).await?;
+                    return Ok(true);
+                }
                 let name = self.store_name(t, &b.store, &b.name, &r.key);
                 b.store
                     .delete(&name)
@@ -1165,6 +1197,23 @@ impl Vault {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Write a tombstone object for a key (B2, the index and, with the tiered flow, the queue to D). The
+    /// caller holds the key lock.
+    async fn write_tombstone(&self, t: &TenantRt, b: &BucketRt, key: &str, existing_gen: Option<u64>) -> VResult<()> {
+        let empty_sha = hex::encode(<Sha256 as sha2::Digest>::digest(b""));
+        let info = ObjInfo {
+            size: 0,
+            etag: String::new(),
+            content_type: None,
+            meta: BTreeMap::new(),
+            mtime_ms: now_ms(),
+        };
+        let generation = next_generation(existing_gen);
+        self.write_object(t, &b.store, &b.name, key, empty(), &info, empty_sha, generation, true, 0)
+            .await?;
+        Ok(())
     }
 
     // ---------------------------------------------------------------- listing
@@ -1456,7 +1505,7 @@ fn validate_key(key: &str) -> VResult<()> {
     Ok(())
 }
 
-fn check_range(range: Option<s3s::dto::Range>, size: u64) -> VResult<Option<(u64, u64)>> {
+pub(crate) fn check_range(range: Option<s3s::dto::Range>, size: u64) -> VResult<Option<(u64, u64)>> {
     match range {
         None => Ok(None),
         Some(r) => {

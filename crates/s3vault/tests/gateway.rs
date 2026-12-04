@@ -726,8 +726,10 @@ async fn core_s3_needs_and_ciphertext_only() {
             .unwrap()
             .to_string_lossy()
             .to_string();
+        // The names are random base32 (no '/'), so a plaintext key path shows up with its slash. A bare
+        // substring check flaked on random names that contain "big".
         assert!(
-            !rel.contains("audio") && !rel.contains("big"),
+            !rel.contains("audio/") && !rel.contains("big/"),
             "plain name in store: {rel}"
         );
         let bytes = std::fs::read(f).unwrap();
@@ -1426,6 +1428,89 @@ async fn wait_fill_idle(env: &Env) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("fill did not finish");
+}
+
+async fn restart(env: &mut Env) {
+    env.running.take().unwrap().shutdown().await;
+    let r = s3vault::start(env.cfg.clone()).await.unwrap();
+    wait_unlocked(&r).await;
+    env.running = Some(r);
+}
+
+async fn put_legacy_objects(env: &Env, n: usize) {
+    for i in 0..n {
+        env.legacy
+            .put_object()
+            .bucket("legacy")
+            .key(format!("f/{i:03}"))
+            .body(ByteStream::from(data(1000 + i * 500, i as u8)))
+            .send()
+            .await
+            .unwrap();
+    }
+}
+
+/// A fill that was running when the process stopped resumes after the restart, with the rate and the
+/// concurrency of its last start; an ended fill does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_resumes_after_a_restart() {
+    let mut env = setup().await;
+    put_legacy_objects(&env, 12).await;
+    admin_post(&env, "/fill/start?bucket=data&max_objects=5").await;
+    wait_fill_idle(&env).await;
+    let idx = tidx(env.vault(), "data");
+    let row = idx.fill_get("data").unwrap();
+    assert!(!row.cursor.is_empty() && !row.finished);
+    assert!(!row.auto_resume, "a session that ended (capped) is not resumed");
+
+    // What a process killed in the middle of a fill leaves behind: the start was recorded, nothing ended it.
+    idx.fill_set_run("data", 12_345_678, 3).unwrap();
+    restart(&mut env).await;
+    for _ in 0..200 {
+        let st = admin_get(&env, "/fill").await;
+        if st[0]["total"]["finished"] == true && st[0]["running"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st = admin_get(&env, "/fill").await;
+    assert_eq!(st[0]["total"]["finished"], true, "the fill resumed and finished");
+    assert_eq!(st[0]["total"]["copied"].as_u64().unwrap(), 12);
+    assert_eq!(st[0]["rate_bytes_per_sec"], 12_345_678, "the resume uses the rate of the last start");
+    assert_eq!(st[0]["concurrency"], 3);
+    assert_eq!(st[0]["total"]["auto_resume"], false, "ended: cleared");
+
+    // Nothing runs after another restart.
+    restart(&mut env).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let st = admin_get(&env, "/fill").await;
+    assert_eq!(st[0]["running"], false);
+    assert_eq!(st[0]["started_ms"], 0);
+}
+
+/// A fill the operator stopped (or never started) is not resumed by a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_fill_does_not_resume_after_a_restart() {
+    let mut env = setup().await;
+    put_legacy_objects(&env, 12).await;
+    admin_post(&env, "/fill/start?bucket=data&max_objects=5").await;
+    wait_fill_idle(&env).await;
+    // A slow restart pass, stopped at once.
+    let r = admin_post(&env, "/fill/start?bucket=data&rate=1000&concurrency=1").await;
+    assert_eq!(r["started"], "data");
+    let idx = tidx(env.vault(), "data");
+    assert!(idx.fill_get("data").unwrap().auto_resume);
+    let r = admin_post(&env, "/fill/stop?bucket=data").await;
+    assert_eq!(r["stopping"], true);
+    let row = idx.fill_get("data").unwrap();
+    assert!(!row.auto_resume, "an operator stop is recorded at once");
+    assert!(!row.cursor.is_empty() && !row.finished);
+
+    restart(&mut env).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let st = admin_get(&env, "/fill").await;
+    assert_eq!(st[0]["running"], false, "not resumed");
+    assert_eq!(st[0]["started_ms"], 0);
 }
 
 /// H3: every admin call needs the bearer token.

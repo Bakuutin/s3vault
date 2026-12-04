@@ -216,6 +216,10 @@ MD5 ETag, and keeps the fallback's ETag and Last-Modified. `rate` is a byte budg
 live read-through fetch is running. `restart=1` resets the cursor for a second pass (cheap: present keys are
 skipped from the index). Size a full fill against the fallback host's uplink: it can saturate it.
 
+A running fill survives a restart: after the vault unlocks, s3vault resumes every fill that was started and
+neither stopped (`/fill/stop`) nor finished, from its cursor, with the `rate` and `concurrency` of its last
+start. A fill that ended (finished, or capped by `max_objects`) or was stopped is not resumed.
+
 Consistency: while the old writer (the application before cutover) still writes to the fallback directly, a filled copy
 goes stale when the fallback later overwrites or deletes that key. Reconcile drops such copies (only rows that
 came from the fallback; client writes and tombstones are never touched):
