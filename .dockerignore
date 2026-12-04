@@ -1,0 +1,12 @@
+target
+.git
+.local
+.claude
+deploy/tools
+deploy/keyd/bin
+deploy/keyd/keys
+*.key
+*.psk
+*.secret
+*.token
+*.env

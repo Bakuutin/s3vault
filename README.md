@@ -481,6 +481,14 @@ Rollback: `mv /usr/local/bin/s3vault.prev /usr/local/bin/s3vault && systemctl re
 above. A unit file change (`deploy/proxy/s3vault.service`) is installed separately:
 `install -m 644 deploy/proxy/s3vault.service /etc/systemd/system/ && systemctl daemon-reload`.
 
+## Run as a container
+
+The proxy can run as a Podman container managed by a Quadlet unit instead of the systemd service. Build the image
+with `podman build --platform linux/amd64 -t localhost/s3vault:<tag> -f deploy/proxy/Dockerfile .`
+(`deploy/proxy/Dockerfile`, self-contained Rust build), set the tag in a copy of `deploy/proxy/s3vault.container.example` and install
+it on a host as `/etc/containers/systemd/s3vault.container`. It uses host networking and the same `/etc/s3vault` and
+`/var/lib/s3vault` as the systemd unit, which it replaces; the unit file header has the start and rollback steps.
+
 ## Troubleshooting
 
 - 503 everywhere: locked. `GET /status` -> `unlock_error`. Is keyd up on the key host (`docker logs s3vault-keyd`)?

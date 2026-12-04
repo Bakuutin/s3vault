@@ -1,0 +1,48 @@
+# Podman Quadlet unit for the s3vault proxy as a container. Replaces deploy/proxy/s3vault.service.
+#
+# Install: cp deploy/proxy/s3vault.container.example /etc/containers/systemd/s3vault.container
+#   (set Image= to the tag built with deploy/proxy/Dockerfile, see its header)
+# Start:   systemctl daemon-reload && systemctl restart s3vault
+# Rollback: systemctl stop s3vault; remove /etc/containers/systemd/s3vault.container; systemctl daemon-reload;
+#   re-install the old unit (deploy/proxy/s3vault.service) with the pre-tiered binary in /usr/local/bin/s3vault,
+#   then systemctl enable --now s3vault. Config, secrets and /var/lib/s3vault are shared and untouched.
+# Stop the old systemd service (and disable it) before starting this unit: both listen on the same ports.
+
+[Unit]
+Description=s3vault encrypting S3 gateway
+# Adjust After=/Wants= to the units your network and your S3 store depend on.
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=s3vault
+# Pin an explicit tag, never latest.
+Image=localhost/s3vault:<image-tag>
+# Host network keeps the configured listen addresses and the host's routing unchanged.
+Network=host
+# The uid:gid that owns the data dir (example value; it must match the Dockerfile user).
+User=991:991
+ReadOnly=true
+# Staging and spool live under /var/lib/s3vault; /tmp is a precaution only.
+Tmpfs=/tmp
+DropCapability=all
+# mlockall needs CAP_IPC_LOCK; the keys live only in RAM.
+AddCapability=IPC_LOCK
+NoNewPrivileges=true
+Ulimit=memlock=-1:-1
+Ulimit=nofile=65536:65536
+Environment=RUST_LOG=info
+Volume=/etc/s3vault:/etc/s3vault:ro,z
+Volume=/var/lib/s3vault:/var/lib/s3vault:z
+# No memory limit on purpose (a limit could OOM-kill the proxy under load). The old unit had MemorySwapMax=0
+# (no swap); podman only sets that via --memory-swap together with --memory, so add both here if wanted:
+# PodmanArgs=--memory=2g --memory-swap=2g
+# Locked memory (mlockall) is not swappable anyway.
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
