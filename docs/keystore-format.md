@@ -54,6 +54,6 @@ key (TUK) per tenant. Slots are HPKE public keys that wrap the MUK (master slot)
 - Software key: `s3vault-slot-key v1` / `kem x25519|p256` / `sk <base64 of the 32-byte scalar>`.
 - Public file: `s3vault-slot-pub v1` / `kem` / `pk <base64>` / `kind host|device|recovery|tenant-device` /
   `label` / `holder` / `backend` / `target master|tenant <name>`.
-- Hardware helper protocol (Secure Enclave `s3vault-se`, TPM, test environment stand-in): `PROGRAM pub REF` prints
+- Hardware helper protocol (TPM, test environment stand-in): `PROGRAM pub REF` prints
   `kem <name>` and `pk <base64>`; `PROGRAM dh REF` reads one base64 line (the sender's ephemeral public key) and
   prints one base64 line (the 32-byte DH output). Descriptor: `helper:REF:PROGRAM [ARGS]`.

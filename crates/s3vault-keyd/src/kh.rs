@@ -5,7 +5,7 @@
 //! slot-keygen --kem x25519|p256 --kind K --label L [--holder H] [--backend B] [--tenant N] --key-out F --pub-out F
 //!                                         software slot key pair (host slot file, Bitwarden recovery slot, tests)
 //! slot-pub --slot DESC --kind K --label L [--holder H] [--backend B] [--tenant N] --pub-out F
-//!                                         slot public file for a helper-held key (Secure Enclave, TPM, stand-in)
+//!                                         slot public file for a helper-held key (TPM, stand-in)
 //! slot-helper-soft pub|dh FILE            the software stand-in for a hardware helper (test environment TPM)
 //! kh-baseline --dir DIR [--out F]         7.2: non-secret baseline from the plain files
 //! kh-init --dir DIR --slot-pub F... --verify-slot DESC [--policy F]

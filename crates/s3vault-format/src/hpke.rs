@@ -2,10 +2,10 @@
 //!
 //! Suites: KEM DHKEM(X25519, HKDF-SHA256) (0x0020) or DHKEM(P-256, HKDF-SHA256) (0x0010), KDF HKDF-SHA256
 //! (0x0001), AEAD ChaCha20-Poly1305 (0x0003). Only the receiver's Diffie-Hellman step needs the private key,
-//! so it sits behind [`SlotSecret`]: a software key in RAM, or a helper program in front of a Secure Enclave
-//! or a TPM that computes the shared point and never shows the private key.
+//! so it sits behind [`SlotSecret`]: a software key in RAM, or a helper program in front of a TPM
+//! that computes the shared point and never shows the private key.
 //!
-//! Implemented here (not with a crate) because the Secure Enclave and the TPM do the DH step themselves;
+//! Implemented here (not with a crate) because the TPM does the DH step themselves;
 //! the tests check every suite both ways against the `hpke` crate.
 
 use crate::{FormatError, Result};

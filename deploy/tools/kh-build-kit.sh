@@ -3,8 +3,8 @@
 # new machine when the admin workstation and the key host (and with them the git server) are gone.
 #
 #   kh-build-kit.sh OUT.tar --bin PLATFORM=DIR [--bin PLATFORM=DIR ...] [--repo DIR]
-#     PLATFORM e.g. macos-arm64, linux-x86_64, linux-arm64; DIR holds s3vault-keyd, s3vault-kh and s3vault
-#     (s3vault-se too on macOS). Release builds without the fault-injection feature.
+#     PLATFORM e.g. linux-x86_64, linux-arm64; DIR holds s3vault-keyd, s3vault-kh and s3vault.
+#     Release builds without the fault-injection feature.
 #
 # Contents: bin/<platform>/*, s3vault-src-<commit>.tar.gz (git archive of the commit), COMMIT,
 # docs/keystore-format.md, deploy/tools/*.sh, RECOVERY.txt (the steps), SHA256SUMS. Prints the kit's sha256.
@@ -29,7 +29,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 K=$T/s3vault-recovery-kit; mkdir -p "$K/bin" "$K/docs" "$K/tools"
 for b in "${BINS[@]}"; do
   p=${b%%=*}; d=${b#*=}; mkdir -p "$K/bin/$p"
-  for f in s3vault-keyd s3vault-kh s3vault s3vault-se; do
+  for f in s3vault-keyd s3vault-kh s3vault; do
     [ -x "$d/$f" ] && cp "$d/$f" "$K/bin/$p/"
   done
   [ -x "$K/bin/$p/s3vault-keyd" ] || { echo "$d has no s3vault-keyd" >&2; exit 1; }

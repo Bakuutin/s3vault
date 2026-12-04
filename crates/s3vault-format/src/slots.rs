@@ -20,8 +20,8 @@
 //!   slot during the migration, the Bitwarden recovery slot (the file is a block in the note), tests.
 //! * `helper:REF:PROGRAM [ARGS...]`: a helper program in front of hardware that keeps the private key. The
 //!   protocol is `PROGRAM ARGS pub REF` (stdout `kem <name>` and `pk <base64>`) and `PROGRAM ARGS dh REF` (stdin
-//!   one base64 line, the sender's ephemeral public key; stdout one base64 line, the DH output). The Secure
-//!   Enclave helper on macOS (`s3vault-se`), a TPM helper on Linux, and the software stand-in
+//!   one base64 line, the sender's ephemeral public key; stdout one base64 line, the DH output). A TPM helper
+//!   on Linux and the software stand-in
 //!   `s3vault-keyd slot-helper-soft` (test environment) all speak it, so the keystore code is the same on every
 //!   platform (principle 2).
 
@@ -163,7 +163,7 @@ pub fn parse_soft_key(text: &str) -> Result<SoftSecret> {
     SoftSecret::from_bytes(kem.ok_or_else(|| serr("missing kem"))?, &sk.ok_or_else(|| serr("missing sk"))?)
 }
 
-/// A slot secret behind a helper program (Secure Enclave, TPM, or the test environment stand-in).
+/// A slot secret behind a helper program (TPM, or the test environment stand-in).
 pub struct HelperSecret {
     program: Vec<String>,
     reference: String,
@@ -293,24 +293,6 @@ mod tests {
         assert_eq!(q.kind, "recovery");
         assert!(SlotPub::parse(&p.to_text().replace("kind recovery", "kind password")).is_err(), "KH7");
         assert!(SlotPub::parse(&p.to_text().replace("label bitwarden-recovery", "label two words")).is_err());
-    }
-
-    /// Real Secure Enclave (macOS): opt-in, never prompts (the test key has no user-presence flag).
-    /// `S3VAULT_SE_HELPER=/path/to/s3vault-se cargo test -p s3vault-format -- --ignored secure_enclave`
-    #[test]
-    #[ignore]
-    fn secure_enclave_helper_roundtrip() {
-        let Ok(helper) = std::env::var("S3VAULT_SE_HELPER") else { return };
-        let d = std::env::temp_dir().join(format!("se-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&d).unwrap();
-        let key = d.join("device.se");
-        let st = std::process::Command::new(&helper).arg("create").arg(&key).output().unwrap();
-        assert!(st.status.success(), "create failed");
-        let s = open_descriptor(&format!("helper:{}:{helper}", key.display())).unwrap();
-        assert_eq!(s.kem(), Kem::P256);
-        let (enc, ct) = crate::hpke::seal(Kem::P256, &s.public_key(), b"i", b"a", b"muk").unwrap();
-        assert_eq!(&crate::hpke::open(s.as_ref(), &enc, b"i", b"a", &ct).unwrap()[..], b"muk");
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

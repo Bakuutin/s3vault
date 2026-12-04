@@ -81,7 +81,6 @@ fn harden() {
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &rl);
-        #[cfg(target_os = "linux")]
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
 }

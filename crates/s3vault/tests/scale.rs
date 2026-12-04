@@ -49,7 +49,7 @@ async fn start_fs_s3(root: &Path) -> std::net::SocketAddr {
     addr
 }
 
-/// Current resident set size of this process in bytes (`ps`, works on Linux and macOS).
+/// Current resident set size of this process in bytes (`ps`, works on Linux).
 fn rss_bytes() -> u64 {
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
